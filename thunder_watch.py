@@ -36,6 +36,7 @@ import argparse
 import concurrent.futures
 import json
 import math
+import os
 import sys
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -239,19 +240,73 @@ def load_gpx(path):
     return pts
 
 
-def route_timeline(pts, start_utc, pace_factor=0.7, break_factor=1.125):
+def _smooth_profile(pts, seg_m=60.0):
+    """Return the route with elevations replaced by a running mean over
+    seg_m of travel. Recorded traces carry metre-scale elevation noise at
+    ~10 m point spacing, and Tobler penalises deviation in both
+    directions, so raw per-point slope charges that noise as real
+    climbing. On the Whitney descent the raw file logs 3,514 m of
+    absolute elevation change against a 1,868 m net drop, which inflated
+    the modelled descent from about 6 h to 12.7 h."""
+    n = len(pts)
+    if n < 3:
+        return pts
+    cum = [0.0]
+    for (a1, o1, _e1), (a2, o2, _e2) in zip(pts, pts[1:]):
+        cum.append(cum[-1] + math.hypot(
+            (o2 - o1) * 111.195 * math.cos(math.radians(a1)),
+            (a2 - a1) * 111.195) * 1000.0)
+    out = []
+    lo = hi = 0
+    for i in range(n):
+        while lo < i and cum[i] - cum[lo] > seg_m / 2:
+            lo += 1
+        while hi < n - 1 and cum[hi] - cum[i] < seg_m / 2:
+            hi += 1
+        avg = sum(p[2] for p in pts[lo:hi + 1]) / (hi - lo + 1)
+        out.append((pts[i][0], pts[i][1], avg))
+    return out
+
+
+SLOPE_SEG_M = 60.0   # slope evaluated over >= this distance
+SLOPE_CLAMP = 0.55   # |slope| ceiling; beyond this it is scrambling
+
+
+def route_timeline(pts, start_utc, pace_factor=0.7, break_factor=1.125,
+                   climb_factor=None, descent_factor=None):
     """Assign an arrival time to every route point using Tobler's hiking
     function scaled by pace_factor (0.7 ~ loaded backpacker), inflated by
-    break_factor for rest stops. Returns [(t_utc, lat, lon, ele, dist_km)]."""
+    break_factor for rest stops. Returns [(t_utc, lat, lon, ele, dist_km)].
+
+    climb_factor / descent_factor: optional slope-classified factors
+    (slope beyond +/-3 percent). FIT ground truth from the Aug 2026 Four
+    Pass Loop showed the party's climb factor is a day-to-day constant
+    (0.61/0.61/0.63) while whole-day blends wander with stop fraction -
+    and pass arrivals, the number weather boundaries key to, are climb
+    driven. When given, pace_factor still covers near-flat ground."""
     out = [(start_utc, pts[0][0], pts[0][1], pts[0][2], 0.0)]
     t, dist = start_utc, 0.0
+    # Slope is evaluated over >= SLOPE_SEG_M of travel and clamped, never
+    # point to point. Recorded traces carry metre-scale elevation noise on
+    # ~10 m point spacing; Tobler penalises deviation in BOTH directions,
+    # so raw per-point slope charges that noise as real climbing. On the
+    # Whitney descent the raw file logs 3,514 m of absolute elevation
+    # change against a 1,868 m net drop, which inflated the modelled
+    # descent from ~6 h to 12.7 h.
+    pts = _smooth_profile(pts)
     for (a1, o1, e1), (a2, o2, e2) in zip(pts, pts[1:]):
         x = (o2 - o1) * 111.195 * math.cos(math.radians(a1))
         y = (a2 - a1) * 111.195
         dd = math.hypot(x, y)
         if dd > 0:
-            slope = (e2 - e1) / 1000.0 / dd
-            v = 6.0 * math.exp(-3.5 * abs(slope + 0.05)) * pace_factor
+            slope = max(-SLOPE_CLAMP,
+                        min(SLOPE_CLAMP, (e2 - e1) / 1000.0 / dd))
+            f = pace_factor
+            if climb_factor is not None and slope > 0.03:
+                f = climb_factor
+            elif descent_factor is not None and slope < -0.03:
+                f = descent_factor
+            v = 6.0 * math.exp(-3.5 * abs(slope + 0.05)) * f
             t = t + timedelta(hours=dd / max(v, 0.5) * break_factor)
             dist += dd
         out.append((t, a2, o2, e2, dist))
@@ -366,7 +421,12 @@ def _fetch_openmeteo_curve(lat, lon, date_utc=None):
         cin = h["convective_inhibition"][i] or 0.0
         pop = (h["precipitation_probability"][i] or 0) / 100.0
         dt = datetime.strptime(t, "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
-        curve[dt] = {"p": hourly_lightning_prob(cape, cin, pop),
+        p = hourly_lightning_prob(cape, cin, pop)
+        # blend discount v0: in the Aug 2026 verification the blend's
+        # p>=0.5 hours verified at 0.000 observed (6 hrs) and its Brier ran
+        # ~2x HRRR's; discount and cap until the harness says otherwise.
+        p = min(0.45, round(0.75 * p, 2))
+        curve[dt] = {"p": p,
                      "cape": cape, "cin": cin, "pop": pop, "src": "open-meteo"}
     return curve
 
@@ -425,6 +485,54 @@ def fetch_convective_forecast(lat, lon, date_utc=None, hours_ahead=18):
     return curve
 
 
+def fetch_convective_forecast_track(timeline, hours_ahead=18,
+                                    overlap_h=1.5):
+    """Follow-the-hiker forecast. Each hour's P is evaluated at the
+    hiker's PROJECTED position for that hour - sampled at t-overlap_h, t,
+    and t+overlap_h (positions clamp to trailhead/camp) so pace error in
+    either direction is covered - taking the max across the samples.
+    HRRR-direct does the per-point work (the field is downloaded once per
+    hour regardless of sample count); hours HRRR cannot deliver fall back
+    to the centroid chain, which is corridor-scale by nature (point APIs).
+    Live only; replay stays on the centroid path."""
+    now_h = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                               microsecond=0)
+    clat = sum(p[1] for p in timeline) / len(timeline)
+    clon = sum(p[2] for p in timeline) / len(timeline)
+    samples = {}
+    for k in range(hours_ahead + 1):
+        t = now_h + timedelta(hours=k)
+        pts = set()
+        for dh in (-overlap_h, 0.0, overlap_h):
+            la, lo, _e = hiker_pos(timeline, t + timedelta(hours=dh))
+            pts.add((round(la, 4), round(lo, 4)))
+        samples[t] = sorted(pts)
+    curve = {}
+    try:
+        from hrrr_direct import fetch_hrrr_curve
+        curve.update(fetch_hrrr_curve(
+            clat, clon, hours_ahead=hours_ahead,
+            hourly_lightning_prob=hourly_lightning_prob, samples=samples))
+        for t in curve:
+            curve[t]["src"] += "+track"
+    except Exception:
+        pass
+    need = [now_h + timedelta(hours=k) for k in range(hours_ahead + 1)]
+    missing = [t for t in need if t not in curve]
+    if missing:
+        try:
+            fb = fetch_convective_forecast(clat, clon,
+                                           hours_ahead=hours_ahead)
+            for t in missing:
+                if t in fb:
+                    curve[t] = fb[t]
+        except Exception:
+            pass
+    if not curve:
+        raise RuntimeError("all forecast sources failed")
+    return curve
+
+
 def fetch_nws_thunder(lat, lon):
     """Fallback/alternate environment source: NWS gridpoint
     probabilityOfThunder (live only, no archive). Returns the same curve
@@ -450,6 +558,9 @@ def fetch_nws_thunder(lat, lon):
     return curve
 
 
+CAL_EXP = 1.35  # point-scale calibration v0 (provisional, n=67 hours)
+
+
 def hourly_lightning_prob(cape, cin, pop):
     """P(lightning within ~15 km of the route during one hour) from the
     forecast environment. The CAPE ramp is deliberately aggressive at low
@@ -457,6 +568,10 @@ def hourly_lightning_prob(cape, cin, pop):
     would stay capped over the plains. Placeholder calibration; the replay
     harness is the tool for fitting these numbers properly."""
     ramp = [(100, 0.10), (300, 0.35), (600, 0.55), (1000, 0.65), (2000, 0.80)]
+    # CAL_EXP note: final value is squeezed p -> p**CAL_EXP (point-scale
+    # calibration v0, fitted on the Aug 17-20 2026 verification: raw values
+    # verified as corridor-scale conviction, overforecast 15-km point
+    # events; Brier 0.048 -> 0.040, skill -0.12 -> +0.06 at 15 km).
     if cape < ramp[0][0]:
         p = 0.0
     else:
@@ -471,7 +586,7 @@ def hourly_lightning_prob(cape, cin, pop):
         p *= 0.6
     if cape >= 100:
         p = max(p, 0.5 * pop)
-    return min(p, 0.85)
+    return min(p, 0.85) ** CAL_EXP
 
 
 def forecast_window_prob(curve, now, hours=3.0):
@@ -530,14 +645,236 @@ def exposure_factor(ele_m, crest=False, treeline_m=TREELINE_M):
     return e
 
 
+DEM_CANDIDATES = ["/home/claude/dem/topo.nc",
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "dem", "topo.nc")]
+
+
+_HGT_CACHE = {}
+HGT_DIRS = ["/home/claude/dem",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "dem")]
+
+
+def _hgt_elev(points):
+    """Sample SRTM .hgt tiles directly (no gmt dependency). Tiles are
+    square arrays of big-endian int16, 1201 or 3601 per side, row 0 at
+    the north edge. Returns list of floats, or None if any tile is
+    missing."""
+    import struct
+    out = []
+    for la, lo in points:
+        ilat, ilon = math.floor(la), math.floor(lo)
+        key = (ilat, ilon)
+        if key not in _HGT_CACHE:
+            name = (f"{'N' if ilat >= 0 else 'S'}{abs(ilat):02d}"
+                    f"{'E' if ilon >= 0 else 'W'}{abs(ilon):03d}.hgt")
+            path = next((os.path.join(d, name) for d in HGT_DIRS
+                         if os.path.exists(os.path.join(d, name))), None)
+            if path is None:
+                _HGT_CACHE[key] = None
+            else:
+                raw = open(path, "rb").read()
+                n = int(round(math.sqrt(len(raw) / 2)))
+                _HGT_CACHE[key] = (raw, n)
+        tile = _HGT_CACHE[key]
+        if tile is None:
+            return None
+        raw, n = tile
+        row = int(round((ilat + 1 - la) * (n - 1)))
+        col = int(round((lo - ilon) * (n - 1)))
+        row = max(0, min(n - 1, row))
+        col = max(0, min(n - 1, col))
+        off = 2 * (row * n + col)
+        v = struct.unpack(">h", raw[off:off + 2])[0]
+        if v == -32768:
+            return None
+        out.append(float(v))
+    return out
+
+
+def _dem_elev(points):
+    """Sample terrain elevations for [(lat, lon), ...] from the local DEM
+    via gmt grdtrack, trying each candidate grid until one covers the
+    points (regional grids: the Elks build and the Sierra build are
+    different files). Returns list of floats or None."""
+    vals = _hgt_elev(points)
+    if vals is not None:
+        return vals
+    import subprocess
+    inp = "".join(f"{lo} {la}\n" for la, lo in points)
+    for grid in DEM_CANDIDATES:
+        if not os.path.exists(grid):
+            continue
+        try:
+            r = subprocess.run(["gmt", "grdtrack", f"-G{grid}"],
+                               input=inp, capture_output=True, text=True,
+                               timeout=60)
+            vals = []
+            ok = True
+            for line in r.stdout.strip().splitlines():
+                v = line.split()[-1]
+                if v in ("NaN", "nan"):
+                    ok = False
+                    break
+                vals.append(float(v))
+            if ok and len(vals) == len(points):
+                return vals
+        except Exception:
+            continue
+    return None
+
+
+def classify_crest(lat, lon, ele):
+    """summit / pass / crest from the terrain around a route high point:
+    sample 8 compass points 300 m out; if none stand higher the point is
+    a summit, if opposing neighbors stand higher it is a pass (saddle),
+    otherwise a shoulder ("crest"). Falls back to "crest" without a DEM."""
+    ring = []
+    for k in range(8):
+        br = math.radians(k * 45.0)
+        la = lat + 0.3 * math.cos(br) / 111.195
+        lo = lon + 0.3 * math.sin(br) / (111.195 * math.cos(math.radians(lat)))
+        ring.append((la, lo))
+    elevs = _dem_elev(ring)
+    if elevs is None:
+        return "crest"
+    higher = [i for i, e in enumerate(elevs) if e > ele + 15.0]
+    if not higher:
+        return "summit"
+    if len(higher) >= 2 and any((j - i) % 8 in (3, 4, 5)
+                                for i in higher for j in higher if j != i):
+        return "pass"
+    return "crest"
+
+
+def find_crest_marks(timeline, treeline_m=TREELINE_M, step_km=0.15,
+                     min_sep_km=0.5):
+    """Named-worthy high features along the route: samples the route
+    every step_km above the treeline band, batch-classifies each sample
+    against the DEM (summit / pass / crest via the 8-point ring), and
+    clusters consecutive like-classified samples into single marks - the
+    highest point of a summit cluster, the lowest of a pass cluster.
+    Catches saddles the route climbs THROUGH (Old Army Pass on a
+    continuing ascent) as well as crossings and summits. Without a DEM,
+    falls back to route-profile maxima labeled "crest".
+    Returns [{"t","lat","lon","ele","km","kind"}] in route order."""
+    floor = treeline_m - 200
+    samples = []
+    last_km = -1e9
+    for (t, la, lo, e, km) in timeline:
+        if e < floor or km - last_km < step_km:
+            continue
+        samples.append((t, la, lo, e, km))
+        last_km = km
+    if not samples:
+        return []
+    ring_pts = []
+    for (_t, la, lo, _e, _k) in samples:
+        for rad in (0.3, 0.6):
+            for k8 in range(8):
+                br = math.radians(k8 * 45.0)
+                ring_pts.append((la + rad * math.cos(br) / 111.195,
+                                 lo + rad * math.sin(br)
+                                 / (111.195 * math.cos(math.radians(la)))))
+    elevs = _dem_elev(ring_pts)
+    marks = []
+    if elevs is None:
+        # DEM unavailable: route-profile maxima, generic label
+        top = max(p[3] for p in timeline)
+        for (t, la, lo, e, km) in samples:
+            if e >= top - 250 and (not marks
+                                   or km - marks[-1]["km"] > min_sep_km
+                                   or e > marks[-1]["ele"]):
+                if marks and km - marks[-1]["km"] <= min_sep_km:
+                    marks.pop()
+                marks.append({"t": t, "lat": la, "lon": lo, "ele": e,
+                              "km": km, "kind": "crest"})
+        return marks
+    kinds = []
+    opposed = lambda idx: any((b - a) % 8 in (3, 4, 5)
+                              for a in idx for b in idx if a != b)
+    for i, (_t, _la, _lo, e, _k) in enumerate(samples):
+        inner = elevs[i * 16:i * 16 + 8]
+        outer = elevs[i * 16 + 8:i * 16 + 16]
+        def saddle(ring):
+            hi = [j for j, v in enumerate(ring) if v > e + 30.0]
+            lo_ = [j for j, v in enumerate(ring) if v < e - 40.0]
+            return opposed(hi) and opposed(lo_)
+        if not [v for v in inner if v > e + 30.0]:
+            kinds.append("summit")
+        elif saddle(inner) or saddle(outer):
+            # true saddle at trail scale (300 m) or terrain scale
+            # (600 m): flanks rise on opposed sides AND the crossing axis
+            # drops on opposed sides. Canyon floors fail the drop test;
+            # slope traverses fail opposition; gentle trail cols that
+            # look flat at 300 m resolve at 600 m.
+            kinds.append("pass")
+        else:
+            kinds.append("crest")
+    # cluster consecutive like-kind samples into single marks
+    i = 0
+    while i < len(samples):
+        kind = kinds[i]
+        j = i
+        while j + 1 < len(samples) and kinds[j + 1] == kind \
+                and samples[j + 1][4] - samples[j][4] < 3 * step_km:
+            j += 1
+        if kind in ("summit", "pass"):
+            grp = samples[i:j + 1]
+            pick = max(grp, key=lambda x: x[3]) if kind == "summit" \
+                else min(grp, key=lambda x: x[3])
+            t, la, lo, e, km = pick
+            if marks and km - marks[-1]["km"] < min_sep_km \
+                    and marks[-1]["kind"] == kind:
+                if e > marks[-1]["ele"]:
+                    marks.pop()
+                else:
+                    i = j + 1
+                    continue
+            marks.append({"t": t, "lat": la, "lon": lo, "ele": e,
+                          "km": km, "kind": kind})
+        i = j + 1
+    # drop the start point itself (a camp is not a crossing), sub-band
+    # passes (descent notches), and low knolls posing as summits
+    marks = [m for m in marks if m["km"] > 0.3]
+    marks = [m for m in marks if m["kind"] != "pass"
+             or m["ele"] >= treeline_m - 100]
+    marks = [m for m in marks if m["kind"] != "summit"
+             or m["ele"] >= treeline_m]
+    # suppress minor ridge-bump summits: keep the principal summit and
+    # anything within 100 m of it, or truly isolated peaks (>5 km)
+    tops = [m for m in marks if m["kind"] == "summit"]
+    if tops:
+        emax = max(m["ele"] for m in tops)
+        marks = [m for m in marks if m["kind"] != "summit"
+                 or m["ele"] >= emax - 100
+                 or all(abs(m["km"] - o["km"]) > 5.0
+                        for o in tops if o["ele"] > m["ele"] + 100)]
+    # out-and-back: the same physical feature crossed twice keeps both
+    # times (both crossings matter to the weather) but the later one is
+    # tagged a return of the first
+    for i, m in enumerate(marks):
+        for p in marks[:i]:
+            dk = math.hypot((m["lon"] - p["lon"]) * 111.195
+                            * math.cos(math.radians(m["lat"])),
+                            (m["lat"] - p["lat"]) * 111.195)
+            if dk < 0.2 and m["kind"] == p["kind"]:
+                m["return_of"] = p["km"]
+                break
+    return marks
+
+
 def hazard_band(h):
-    if h >= 0.60:
-        return "EXTREME"
-    if h >= 0.35:
-        return "HIGH"
-    if h >= 0.15:
+    """Bands on calibrated-P hazard. Raw-era thresholds were .15/.35/.60;
+    calibration v0 (p -> p**1.35) maps the same weather to ~0.7x, so the
+    bands rescale to keep the trip-validated operational behavior."""
+    if h < 0.10:
+        return "LOW"
+    if h < 0.25:
         return "MODERATE"
-    return "LOW"
+    if h < 0.50:
+        return "HIGH"
+    return "EXTREME"
 
 
 def _crest_flags(timeline, window_km=1.2, tol_m=40.0):
@@ -1249,9 +1586,12 @@ def main():
         try:
             ha = max(18, int((timeline[-1][0] + timedelta(hours=9)
                               - now).total_seconds() // 3600) + 1)
-            curve = fetch_convective_forecast(
-                c_lat, c_lon, date_utc=now if replay else None,
-                hours_ahead=ha)
+            if replay:
+                curve = fetch_convective_forecast(
+                    c_lat, c_lon, date_utc=now, hours_ahead=ha)
+            else:
+                curve = fetch_convective_forecast_track(
+                    timeline, hours_ahead=ha)
         except Exception:
             curve = None
         if curve is None and not replay:

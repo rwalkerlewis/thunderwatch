@@ -40,7 +40,11 @@ def sunset_utc(lat, lon, date):
         + timedelta(minutes=minutes)
 
 
-def fmt_clock(dt_local, ref_date=None):
+def fmt_clock(dt_local, ref_date=None, with_date=False):
+    """HHMM, or "Thu Sep 10 HHMM" when with_date. The +1 suffix marks a
+    day rollover in the compact form; with dates shown it is redundant."""
+    if with_date:
+        return f"{dt_local:%a %b %-d} {dt_local:%H%M}"
     s = f"{dt_local:%H%M}"
     if ref_date and dt_local.date() > ref_date:
         s += "+1"
@@ -52,6 +56,12 @@ def main():
     ap.add_argument("gpx")
     ap.add_argument("start_local", help="YYYY-MM-DDTHH:MM local, or HH:MM today")
     ap.add_argument("--pace-factor", type=float, default=0.7)
+    ap.add_argument("--dates", action="store_true",
+                    help="print weekday and date on every timeline row")
+    ap.add_argument("--climb-factor", type=float, default=None,
+                    help="slope-classified factor for climbs (FIT truth: "
+                         "the party constant that sets pass arrivals)")
+    ap.add_argument("--descent-factor", type=float, default=None)
     ap.add_argument("--utc-offset", type=float, default=-6.0)
     ap.add_argument("--units", choices=["mi", "km"], default="mi")
     ap.add_argument("--label", default=None)
@@ -81,7 +91,9 @@ def main():
             - timedelta(hours=a.utc_offset)
 
     pts = tw.load_gpx(a.gpx)
-    tl = tw.route_timeline(pts, start, a.pace_factor)
+    tl = tw.route_timeline(pts, start, a.pace_factor,
+                       climb_factor=a.climb_factor,
+                       descent_factor=a.descent_factor)
     clat = sum(p[1] for p in tl) / len(tl)
     clon = sum(p[2] for p in tl) / len(tl)
     length_km = tl[-1][4]
@@ -90,7 +102,10 @@ def main():
     try:
         _ha = max(18, int((tl[-1][0] + __import__("datetime").timedelta(hours=9)
                            - now).total_seconds() // 3600) + 1)
-        curve = tw.fetch_convective_forecast(clat, clon, hours_ahead=_ha)
+        try:
+            curve = tw.fetch_convective_forecast_track(tl, hours_ahead=_ha)
+        except Exception:
+            curve = tw.fetch_convective_forecast(clat, clon, hours_ahead=_ha)
     except Exception:
         try:
             curve = tw.fetch_nws_thunder(clat, clon)
@@ -150,25 +165,15 @@ def main():
     L.append("")
 
     # landmark timeline: start, crest groups, day's peak hazard, sunset, end
-    L.append(f"TIMELINE ({fmt_clock(local(start))} start, "
+    L.append(f"TIMELINE ({fmt_clock(local(start), None, a.dates)} start, "
              f"pace factor {a.pace_factor}):")
-    crest = tw._crest_flags(tl)
     marks = [(tl[0][0], tl[0][3], 0.0, "leave camp/trailhead")]
-    top = max(p[3] for p in tl)
-    group = []
-    n_pass = 0
-    for i, (t, la, lo, e, d) in enumerate(tl):
-        if crest[i] and e >= top - 250 and e >= a.treeline_m - 200:
-            group.append((t, e, d))
-        elif group:
-            n_pass += 1
-            g = max(group, key=lambda x: x[1])
-            marks.append((g[0], g[1], g[2], f"Ps{n_pass}"))
-            group = []
-    if group:
-        n_pass += 1
-        g = max(group, key=lambda x: x[1])
-        marks.append((g[0], g[1], g[2], f"Ps{n_pass}"))
+    auto_kind = {}
+    for ci, m in enumerate(tw.find_crest_marks(tl, a.treeline_m), 1):
+        key = f"Ps{ci}"
+        auto_kind[key] = m["kind"] + (" (return)" if "return_of" in m
+                                      else "")
+        marks.append((m["t"], m["ele"], m["km"], key))
     if a.waypoints:
         for pair in a.waypoints.split(","):
             kmtxt, _, wlabel = pair.partition("=")
@@ -200,10 +205,9 @@ def main():
             marks.append((ss_utc, None, None, "sunset"))
     marks.append((tl[-1][0], tl[-1][3], tl[-1][4], "end of route"))
     marks.sort(key=lambda m: m[0])
-    pass_labels = {m[3] for m in marks if m[3].startswith("Ps")}
     for t, e, d, label in marks:
-        is_pass = label in pass_labels
-        label = names.get(label, "pass/crest" if is_pass else label)
+        is_pass = label in auto_kind
+        label = names.get(label, auto_kind.get(label, label))
         p_here = ""
         trip = curve.get(t.replace(minute=0, second=0, microsecond=0)) \
             if curve else None
@@ -213,11 +217,11 @@ def main():
             if is_pass:
                 p_here += f" (P={trip['p']:.2f})"
         if e is None:
-            L.append(f"  {fmt_clock(local(t), hike_date.date()):>9}  {label}")
+            L.append(f"  {fmt_clock(local(t), hike_date.date(), a.dates):>16}  {label}")
         else:
             ev, eu2 = e_u(e)
             dv2, du2 = d_u(d)
-            L.append(f"  {fmt_clock(local(t), hike_date.date()):>9}  {label:<28} "
+            L.append(f"  {fmt_clock(local(t), hike_date.date(), a.dates):>16}  {label:<28} "
                      f"{ev:8,.0f} {eu2}   {du2} {dv2:.1f}{p_here}")
     L.append("")
     if prof:

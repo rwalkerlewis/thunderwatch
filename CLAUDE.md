@@ -329,3 +329,224 @@ Evening cycle decides the go time in tonight's oneline; final check 0430.
 Monitoring command (the future daemon loop, roadmap 7):
 python3 thunder_watch.py 0 0 --gpx examples/4pl-day-4-from-camp.gpx
   --start-local 2026-08-20T05:30 --pace-factor 0.50
+
+## Verification study (Aug 17-20 2026) and calibration v0
+
+New scripts: glm_hourly.py (observed hourly GLM flash counts within 15/40/
+100 km of a point, archive-sampled, cached CSV, union-safe across chunked
+runs), hindcast_curves.py (archived same-morning 12Z HRRR cycle + archived
+blend, per-hour CSV), verify_forecast.py (join, per-day tables, Brier vs
+climatology, reliability bins, contingency, false-alarm anatomy).
+
+Findings on the trip period (67 scored hours, 3 events at 15 km):
+- HRRR ranked hours correctly: both real events (Wed 1200/1300, dmin 7.5/
+  9.7 km - the live WARNING) fell in its top probability bin.
+- Raw P verified as corridor-scale conviction, not point probability:
+  skill +0.05 at 40 km, -0.12 at 15 km. Wed 1500-1700 "false alarms" had
+  storms at 45-57 km; Thu 1100-1200 were dead wrong (nothing within
+  100+ km); Thu afternoon storms came 44-67 km, never inside 15.
+- The blend was strictly worse: Brier ~2x HRRR, and its p>=0.5 hours
+  (6 of them) verified at 0.000.
+- Thu 0800 "event" (2 flashes, 10.6 km) is suspect: total regional
+  silence before/after (dmin 582 km next hour) and the hiker on the climb
+  reported clear skies. Possible GLM artifact; scored as observed anyway.
+
+Changes (calibration v0, provisional at n=67):
+- hourly_lightning_prob: final p -> p**CAL_EXP, CAL_EXP=1.35
+  (15-km Brier 0.048 -> 0.040, skill -0.12 -> +0.06; **1.7 scored 0.038
+  but is too aggressive to fit on one episode - harness question).
+- Open-Meteo blend path: p -> min(0.45, 0.75*p) after the squeeze
+  (blend Brier 0.109 -> ~0.07, beating climatology).
+- REGRESSION ANCHORS UPDATED: 2024-08-05 replay briefing 14h is now 0.41
+  (was 0.64 raw-era). hlp(300,0,0)=0.24, hlp(600,0,0)=0.45.
+- OPERATIONAL CAVEAT: hazard bands, the 0.25 oneline boundary rule, and
+  the tier floors were tuned/validated against raw-era P during the live
+  trip. Under calibrated P the same weather reads ~0.7x, so boundaries
+  derive later. First harness task: refit thresholds against calibrated P
+  or the trip's operational record is not comparable.
+
+## FIT ground truth (day 4) - the pace-factor decomposition
+
+fit_analyze.py added: parses a Garmin FIT activity (fitparse, optional
+dep), reports exact start/pass/end times, odometer distance, moving vs
+stopped split from odometer-derived speed (the device speed field is
+unreliable under smart recording), Tobler factors on the activity's own
+decimated geometry (50 m segments, slope clamped +/-0.6), HR summary, and
+scores a prior projection (--route + --pace-factor).
+
+Day-4 findings (activity 24053579003): start 055702, Buckskin 091839
+(12,459 ft), Maroon Lake 132032. Projection score at factor 0.50 on the
+route model: pass -14 min, end -15 min (conservative both times, ~3% of a
+7.4 h day). THE DECOMPOSITION: odometer 16.13 km vs route model 12.11 km
+(+33%) - the calibrated "0.50" was substantially absorbing route-geometry
+undercount (simplified GPX vs real switchbacks), not party slowness. On
+true geometry the party is factor 0.58; moving 5.20 h at 2.93 km/h with
+2.19 h stopped (30%). Lesson, now doctrine: pace factors are
+ROUTE-FILE-RELATIVE - never apply a factor calibrated on one geometry to
+another; prefer FIT calibration when tracks are available; expect
+simplified route traces to undercount switchback terrain 25-35%. Its
+consistency (0.50 +/- 0.01 across four days) came from the geometry error
+being systematic, not from the party being metronomic - though they were
+that too.
+
+Day-2 FIT (activity 24053396525): start 061049, West Maroon 075044
+(12,474 ft), camp 194127; 22.28 km odometer vs 23.16 km geneva-south
+model (-4 percent - trace-derived geometry is good, closing the loop on
+the day-4 +33 percent generic-track finding; the small overcount is the
+composite routing past camp 8 to the outlet). Projection at 0.54: pass
+-18 min, end -12 min, conservative again. Moving 7.47 h at 2.71 km/h,
+stopped 5.75 h (43 percent - day 2 genuinely was the long-breaks day; day
+4 was 30 percent). True-geometry factors: climb 0.61, descent 0.45, day
+0.47. HR 112/111 max 154, flat effort across 13.5 h.
+
+Day-3 FIT (activity 24053397972): recording 064924 -> 113740; Trail Rider
+090318 (12,430 ft) - her "TRP by 9:30" report was 27 min conservative, and
+the live projection bracket (0945-1034) even more so. Two compounding
+causes, both now understood: (1) the route model carries ~0.95 km of
+synthetic camp connector she never walked (odometer 8.79 vs model 9.55 km,
+-8%), and (2) the live 0.50 was calibrated against her 0627 "headed out"
+fix but the FIT shows movement from 0649 - the 22 min pack-up gap deflated
+her apparent speed. Moving 3.21 h at 2.55 km/h, stopped 1.59 h (33%). HR
+108/110 max 145, the easiest day physiologically.
+
+THREE-DAY SYNTHESIS (the real calibration product): true-geometry climb
+factors 0.61 / 0.61 / 0.63 across days 2/3/4 - the party's climbing
+engine is a constant. Day-to-day variation lives in stop fraction (43 /
+33 / 30 percent) and descent care (0.45 / 0.46 / 0.54). Pass-arrival
+projections - the number the weather boundaries key to - should use the
+climb factor ~0.62 on trace-derived geometry, not a whole-day blend on a
+generic track. Self-reports ran conservative all trip (pass reports 11-27
+min late vs FIT); the instrument beats the messenger.
+
+## Post-trip code updates (FIT + weather verification driven)
+
+1. FOLLOW-THE-HIKER FORECAST (the standing rule): live route runs now use
+   fetch_convective_forecast_track - each hour's P is evaluated at the
+   hiker's projected position for that hour, sampled at t-1.5h/t/t+1.5h
+   (clamped to trailhead/camp) and taking the max, so pace error in either
+   direction is covered. HRRR-direct extracts all samples from one field
+   download (free); fallback sources remain centroid/corridor-scale and
+   keep their src tags; hours served by track sampling are tagged
+   "+track". Replay stays centroid until HRRR-archive replay lands.
+2. Segment pace factors: route_timeline(climb_factor=, descent_factor=)
+   classified at +/-3 percent slope; CLI --climb-factor/--descent-factor
+   through daily/trip/inreach reports. Party profile from FIT truth:
+   climb 0.62, descent 0.48, pace (flat) 0.55, on trace-derived geometry.
+3. Thresholds recalibrated to match trip-validated behavior under
+   calibration v0: oneline boundary BOUNDARY_P 0.25 -> 0.15; hazard bands
+   0.15/0.35/0.60 -> 0.10/0.25/0.50. Both glossaries synced (P follows
+   you; new bands).
+
+## inReach delivery gateway
+
+inreach_gateway.py delivers messages straight to a device over the only
+channel consumer inReach permits: device-initiated SMS reply threads.
+Garmin gives consumer devices no standing address by design; a reply
+route exists only after the device messages you, via a dynamic gateway
+number whose reply window lasts weeks. Protocol: at trip start the device
+sends the handshake word (default SUB) to the Twilio number; `register
+--label X` captures and stores the route; `send --label X` (or
+daily_report.py --send-inreach X) delivers, with 160-char
+sentence-boundary splitting, a 10-min rate limit (--force for tier
+alerts), and staleness warnings past 14 days (re-prime by sending any
+message from the device). Credentials via TWILIO_SID/TOKEN/NUMBER env;
+absent credentials everything dry-runs. True standing delivery exists
+only on Garmin professional plans (inReach Portal Connect API) - the
+upgrade path if this ever becomes a service.
+
+Real-device sends are ONELINE ONLY (standing rule; daily_report
+--send-inreach already enforces it by construction). Note for operators:
+username@inreach.garmin.com addresses accept messages only from other
+inReach devices over Iridium; external email to them is silently dropped
+by Garmin. The gateway rejects such targets with an explanation. Reaching
+a device from this system requires the primed SMS route.
+
+## Summit/pass classification (user rule: indicate pass if pass, summit
+## if summit, both if both)
+
+find_crest_marks() replaced the old profile-maxima crest detection:
+samples the route every 150 m above (treeline-200), batch-classifies
+each sample against the DEM with two 8-point rings (300 m and 600 m):
+summit = nothing higher within 300 m; pass = flanks rise on opposed
+sides AND the crossing axis drops on opposed sides, at either ring scale
+(canyon floors fail the drop test, traverses fail opposition, gentle
+cols resolve at 600 m). Clusters like-kind samples, keeps the principal
+summit (minor ridge bumps suppressed at emax-100 / 5 km isolation),
+floors passes at treeline-100 and summits at treeline, drops the camp
+apron (km<0.3), and tags out-and-back re-crossings as returns (both
+crossing times kept - both matter to weather). DEM candidates are tried
+per-call until one covers the points (regional grids differ). Without
+any DEM: falls back to route-profile maxima labeled "crest".
+
+Reports: timeline labels are now the kind words (pass / summit /
+"pass rtn"); --names PsN= still overrides the Nth detected mark in route
+order. ONELINE grammar: "pass HHMM" = first pass crossing beyond a
+1.5 km camp apron; "summit HHMM" = principal summit; each slot appears
+only when its kind exists (4PL days stay pass-only; Langley day shows
+both; verified against all three regression routes).
+
+## Sierra planning additions (Sep 2026)
+
+Pace model fix: route_timeline now smooths elevation over a 60 m running
+mean (_smooth_profile) and clamps slope to +/-0.55 before Tobler. Raw
+10 m traces carry metre-scale elevation noise and Tobler penalises
+deviation in both directions, so noise was charged as climbing: the
+Whitney descent logged 3,514 m of absolute change against a 1,868 m net
+drop and modelled at 12.7 h; smoothed it is about 6 h. The FIT-derived
+factors were refitted on smoothed geometry and held (climb 0.64-0.65,
+descent 0.47-0.56 for the Four Pass party). Descent factor is person and
+trail specific: 0.48 reproduced Kristie's measured 1.6-2.2 km/h; 0.90
+gives ~2.8 km/h on maintained trail and is the default for Bud's own
+plans. Climb 0.62, descent 0.90, flat 0.70 is the current profile.
+
+DEM without GMT: _hgt_elev reads SRTM .hgt tiles directly (big-endian
+int16, 1201 or 3601 per side, row 0 north). _dem_elev tries it first and
+falls back to gmt grdtrack if present. GMT is no longer required anywhere.
+
+Relief and maps: relief.py fetches USGS 3DEP (ImageServer exportImage,
+up to 2000 px, ~6 m/px on a day frame, cached GeoTIFF, needs rasterio),
+falls back to cached SRTM, then ETOPO 2022 15s from CoastWatch ERDDAP
+(needs netCDF4) which also carries bathymetry. draw_relief shades land
+and sea from one joined colormap (shading two masked arrays renders NaN
+black regardless of alpha); hillshade cell size comes from the grid in
+hand, not a constant; contour interval scales with map span (40 m under
+15 km). Inland frames whose minimum is above -150 m are treated as all
+land so Death Valley does not render as ocean. route_map.py (one day),
+trip_map.py (all days, camps, crests, water), situation_map.py (cells
+with motion vectors, GLM flashes, distance rings) replace the GMT path.
+
+Water: water_sources.py queries NHD flowlines (layer 6) and waterbodies
+(layer 12) from hydro.nationalmap.gov, places crossings and near misses
+on the timeline, classifies by fcode (46006 perennial, 46003
+intermittent, 46007 ephemeral, 55800 lake outlet), collapses repeats of
+a paralleled creek per 2.5 km contact stretch, and reports dry stretches.
+Drainage area by D8 on SRTM is implemented but slow; --no-area skips it.
+The east-slope Whitney basins have no real-time USGS discharge gauge; the
+tool says so rather than inventing a flow. find_sources() is the shared
+entry the maps use with --water.
+
+inReach on demand: inreach_ondemand.py polls the Twilio inbox for
+commands from the registered device and replies on the thread. WX =
+oneline for the next trip day; WX 2 / WX 3 = compact / plain; WX SUN 3 =
+named day at a level; NOW = live cells and flashes; ALL = one fragment
+per remaining day; HELP. Trip definition in runs/trip.json. `simulate
+--text` exercises the whole path without credentials. INREACH_SETUP.md
+is the operator guide. Compact and plain styles now show pass / summit /
+pass rtn words.
+
+Reports: --dates prints weekday and date on every timeline row (trip and
+daily reports). --units km fixed a hardcoded "mi" in the sunset lookup
+that silently dropped the after-dark line in metric output.
+
+Planning record: examples/hswp_* are the Horseshoe Meadows to Whitney
+Portal traverse (50.4 km, +3,938 m) cut into 2, 3, and 4 day shapes;
+examples/hswp_itinerary*.md are the generated itineraries. The Crabtree
+Pass to Trail Crest section (km 28.5-31) is the only true route on it,
+part of the Southern Sierra High Route: median terrain slope 35 deg,
+46 percent above 35 deg, class 2 with short class 3; budget two hours for
+2.5 km and do it after first light.
+
+Web direction: ROADMAP.md, thunderwatch_web_outline.md (six phases) and
+thunderwatch_phase1.md (package + FastAPI service) are the plan for an
+agentic web application. Principle fixed there: every number comes from
+engine code; the agent only chooses which engine calls to make.

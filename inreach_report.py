@@ -61,6 +61,10 @@ def main():
     ap.add_argument("gpx")
     ap.add_argument("start_local")
     ap.add_argument("--pace-factor", type=float, default=0.7)
+    ap.add_argument("--climb-factor", type=float, default=None,
+                    help="slope-classified factor for climbs (FIT truth: "
+                         "the party constant that sets pass arrivals)")
+    ap.add_argument("--descent-factor", type=float, default=None)
     ap.add_argument("--utc-offset", type=float, default=-6.0)
     ap.add_argument("--label", default="RT")
     ap.add_argument("--treeline-m", type=float, default=3500.0)
@@ -76,10 +80,16 @@ def main():
     ap.add_argument("--names", default=None,
                     help="rename auto landmarks, e.g. "
                          "'Ps1=West Maroon,Ps2=Frigid Air'")
+    ap.add_argument("--units", choices=["mi", "km"], default="mi",
+                    help="unit system for distances/elevations")
     ap.add_argument("--max-chars", type=int, default=160,
                     help="hard per-message budget (inReach Mini SBD = 160; "
                          "Messenger Plus = 1600)")
     a = ap.parse_args()
+    if a.units == "km":
+        D_SC, D_LB, E_SC, E_LB = 1.0, "km", 1.0, "m"
+    else:
+        D_SC, D_LB, E_SC, E_LB = MI, "mi", FT, "ft"
 
     now = datetime.now(timezone.utc)
     if "T" in a.start_local:
@@ -91,7 +101,9 @@ def main():
             - timedelta(hours=a.utc_offset)
 
     pts = tw.load_gpx(a.gpx)
-    tl = tw.route_timeline(pts, start, a.pace_factor)
+    tl = tw.route_timeline(pts, start, a.pace_factor,
+                       climb_factor=a.climb_factor,
+                       descent_factor=a.descent_factor)
     clat = sum(p[1] for p in tl) / len(tl)
     clon = sum(p[2] for p in tl) / len(tl)
     gain = sum(max(0.0, b[3] - x[3]) for x, b in zip(tl, tl[1:]))
@@ -101,7 +113,10 @@ def main():
     try:
         _ha = max(18, int((tl[-1][0] + __import__("datetime").timedelta(hours=9)
                            - now).total_seconds() // 3600) + 1)
-        curve = tw.fetch_convective_forecast(clat, clon, hours_ahead=_ha)
+        try:
+            curve = tw.fetch_convective_forecast_track(tl, hours_ahead=_ha)
+        except Exception:
+            curve = tw.fetch_convective_forecast(clat, clon, hours_ahead=_ha)
     except Exception:
         try:
             curve = tw.fetch_nws_thunder(clat, clon)
@@ -112,27 +127,19 @@ def main():
     rows = tw.route_briefing(curve, a.utc_offset, tl[0][0]) if curve else []
 
     L = [f"TW {local(start):%a%b%-d} (iss {local(now):%a %H%M})",
-         f"{a.label}: {tl[-1][4]*MI:.1f}mi +{gain*FT:.0f}ft",
+         f"{a.label}: {tl[-1][4]*D_SC:.1f}{D_LB} +{gain*E_SC:.0f}{E_LB}",
          compress_p(rows) if rows else "LTG fcst unavail"]
 
     # landmarks: start, crest groups, peak hazard, sunset, end
-    crest = tw._crest_flags(tl)
-    top = max(p[3] for p in tl)
     marks = [(tl[0][0], tl[0][3], "start")]
-    group = []
-    n_pass = 0
-    for i, (t, la, lo, e, d) in enumerate(tl):
-        if crest[i] and e >= top - 250 and e >= a.treeline_m - 200:
-            group.append((t, e))
-        elif group:
-            n_pass += 1
-            g = max(group, key=lambda x: x[1])
-            marks.append((g[0], g[1], f"Ps{n_pass}"))
-            group = []
-    if group:
-        n_pass += 1
-        g = max(group, key=lambda x: x[1])
-        marks.append((g[0], g[1], f"Ps{n_pass}"))
+    auto_kind = {}
+    key_km = {}
+    cmarks = tw.find_crest_marks(tl, a.treeline_m)
+    for ci, m in enumerate(cmarks, 1):
+        key = f"Ps{ci}"
+        auto_kind[key] = m["kind"] + (" rtn" if "return_of" in m else "")
+        key_km[key] = m["km"]
+        marks.append((m["t"], m["ele"], key))
     if prof:
         pk = max(prof, key=lambda r: r["hazard"])
         marks.append((pk["t"], None, f"pk haz {pk['hazard']:.2f} {pk['band']}"))
@@ -141,18 +148,27 @@ def main():
         ssu = ss.replace(tzinfo=timezone.utc)
         km = max((d for (t, _, _, _, d) in tl if t <= ssu), default=None)
         marks.append((ssu, None,
-                      f"sunset mi{km*MI:.1f}" if km and ssu < tl[-1][0]
+                      f"sunset {D_LB}{km*D_SC:.1f}" if km and ssu < tl[-1][0]
                       else "sunset"))
-    marks.append((tl[-1][0], tl[-1][3], f"end mi{tl[-1][4]*MI:.1f}"))
+    marks.append((tl[-1][0], tl[-1][3], f"end {D_LB}{tl[-1][4]*D_SC:.1f}"))
     marks.sort(key=lambda m: m[0])
+    names = {}
+    if a.names:
+        for pair in a.names.split(","):
+            k, _, v = pair.partition("=")
+            names[k.strip()] = v.strip()
     for t, e, label in marks:
         trip = curve.get(t.replace(minute=0, second=0, microsecond=0)) \
             if curve else None
         ptag = ""
         if trip is not None and label.startswith("Ps"):
             ptag = f" P{trip['p']:.2f}".replace("P0.00", "P0")
-        etag = f" {e*FT:.0f}" if e is not None else ""
-        L.append(f"{clk(local(t), ref)} {label}{etag}{ptag}")
+        etag = f" {e*E_SC:.0f}" if e is not None else ""
+        shown = names.get(label, auto_kind.get(label, label)) \
+            if label.startswith("Ps") else label
+        # compact budget: abbreviate the kind words
+        shown = shown.replace("summit", "smt").replace("pass rtn", "pass-r")
+        L.append(f"{clk(local(t), ref)} {shown}{etag}{ptag}")
 
     if a.names:
         for pair in a.names.split(","):
@@ -175,15 +191,26 @@ def main():
             wx = (f"clr til {first_h:02d}00, pk {pk_p:.2f} "
                   f"{pk_hours[0]:02d}-{pk_hours[-1]+1:02d}h")
         skip = ("start",)
-        p_first = next((m for m in marks if not (m[2] in skip
-                        or m[2].startswith(("pk haz", "sunset", "end")))), None)
+        # oneline slots: first pass crossing beyond the camp apron, and
+        # the principal (highest) summit; each appears only when present
+        p_first = next((m for m in marks
+                        if auto_kind.get(m[2], "").startswith("pass")
+                        and key_km.get(m[2], 9e9) > 1.5), None)
         plan = f"Go {clk(local(start))}"
         if p_first:
             plan += f", pass {clk(local(p_first[0]), ref)}"
+        smts = [m for m in marks if auto_kind.get(m[2], "") == "summit"]
+        if smts:
+            s_top = max(smts, key=lambda m: m[1])
+            plan += f", summit {clk(local(s_top[0]), ref)}"
         plan += f", camp {clk(local(tl[-1][0]), ref)}"
         bound = ""
+        # boundary threshold on CALIBRATED P: raw-era rule was 0.25;
+        # calibration v0 maps the same weather to ~0.7x, so 0.15 keeps the
+        # trip-validated boundary behavior.
+        BOUNDARY_P = 0.15
         hi = next((h for h, p in ((r["local_hour"], r["p_lightning"])
-                   for r in rows) if p >= 0.25), None)
+                   for r in rows) if p >= BOUNDARY_P), None)
         if hi is not None and p_first:
             bound = f" Off pass by {hi:02d}00."
         msg = f"{day}: {wx}. {plan}.{bound}"
@@ -254,7 +281,7 @@ def main():
             pk = max(prof, key=lambda r: r["hazard"])
             km_pk = max((d for (t, _, _, _, d) in tl if t <= pk["t"]),
                         default=None)
-            where = f", mi{km_pk*MI:.1f}" if km_pk is not None else ""
+            where = f", {D_LB}{km_pk*D_SC:.1f}" if km_pk is not None else ""
             sents.append(f"Peak hazard {pk['hazard']:.2f} {pk['band']} "
                          f"at {local(pk['t']):%H%M}{where}.")
         pass_marks = [m for m in marks if m[2].startswith("Ps")
@@ -283,7 +310,7 @@ def main():
             elif label.startswith("sunset"):
                 sents.append(f"{clk(local(t), ref)} {label}.")
             elif label.startswith("end"):
-                etxt = f" {e*FT:.0f}ft" if e is not None else ""
+                etxt = f" {e*E_SC:.0f}{E_LB}" if e is not None else ""
                 sents.append(f"{clk(local(t), ref)} camp "
                              f"{label[4:]}{etxt}.")
             else:
@@ -299,14 +326,16 @@ def main():
                     htxt = " H0" if hval < 0.005 else f" H{hval:.2f}"
                     if trip["p"] >= 0.005 and abs(trip["p"] - hval) >= 0.005:
                         htxt += f" P{trip['p']:.2f}"
-                etxt = f" {e*FT:.0f}ft" if e is not None else ""
-                sents.append(f"{clk(local(t), ref)} {label}{etxt}{htxt}.")
+                etxt = f" {e*E_SC:.0f}{E_LB}" if e is not None else ""
+                shown = names.get(label, auto_kind.get(label, label)) \
+                    if label.startswith("Ps") else label
+                sents.append(f"{clk(local(t), ref)} {shown}{etxt}{htxt}.")
         ss_mark = next((m for m in marks if m[2].startswith("sunset")
-                        and "mi" in m[2]), None)
+                        and D_LB in m[2]), None)
         if ss_mark:
-            km_dark = tl[-1][4] - float(ss_mark[2].split("mi")[1]) / MI
+            km_dark = tl[-1][4] - float(ss_mark[2].split(D_LB)[1]) / D_SC
             if km_dark > 0.2:
-                sents.append(f"Last {km_dark*MI:.1f}mi after dark.")
+                sents.append(f"Last {km_dark*D_SC:.1f}{D_LB} after dark.")
 
         sents[0] = f"{local(start):%a %b%-d}: " + sents[0]
         msgs, cur = [], ""
@@ -338,7 +367,7 @@ def main():
         lambda t: "\n".join(
             _re.sub(r"^(\d{4}(?:\+1)? (?:start|end mi[\d.]+)) \d{3,5}$",
                     r"\1", ln) for ln in t.split("\n")),
-        lambda t: _re.sub(r" \+\d+ft", "", t),
+        lambda t: _re.sub(r" \+\d+(ft|m)\b", "", t),
         lambda t: _re.sub(r" \(iss [^)]*\)", "", t),
         lambda t: "\n".join(
             _re.sub(r"^(\d{4}(?:\+1)? Ps\d) \d{3,5}( P[\d.]+)$",

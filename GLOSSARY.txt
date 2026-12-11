@@ -20,9 +20,10 @@ from one of two sources, whichever is reachable:
     storms in conditions that stay quiet over flat ground.
   - NWS gridpoint "probability of thunder": the Weather Service's own
     calibrated hourly thunder probability for the grid cell.
-P applies to the whole route corridor for that hour. It does NOT say where
-along the route the storm would be, and it is NOT conditioned on the
-hiker's location. Rough reading: 0.00-0.05 quiet, ~0.1 a stray weak cell
+P now follows the hiker: each hour is evaluated at the projected position
+for that hour, sampled 90 minutes early and late as well so pace error is
+covered (max across samples). Only fallback sources (blend/NWS) remain
+corridor-scale, and hours are tagged with their source. Rough reading: 0.00-0.05 quiet, ~0.1 a stray weak cell
 is possible, 0.2-0.4 storms likely somewhere nearby, 0.5+ expect them.
 These numbers are not yet statistically calibrated; trust the shape (which
 hours, which days) more than the exact values.
@@ -35,7 +36,8 @@ Exposure: 1.0 above treeline, sliding down to 0.35 in forest (trees reduce
 but do not remove lightning risk), with a bonus on passes and crests
 (local high points, nowhere to retreat). So the same P=0.4 hour reads
 H=0.40 on a pass but H=0.14 in deep timber.
-Bands: LOW < 0.15, MODERATE 0.15-0.35, HIGH 0.35-0.60, EXTREME >= 0.60.
+Bands: LOW < 0.10, MODERATE 0.10-0.25, HIGH 0.25-0.50, EXTREME >= 0.50
+(rescaled for calibration v0; same weather, same band as the trip).
 "pk haz" / "peak hazard" is the worst H moment of the whole day and when
 it occurs.
 

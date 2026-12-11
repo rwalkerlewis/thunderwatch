@@ -1,0 +1,12 @@
+{
+  "utc_offset": -7,
+  "units": "km",
+  "pace_factor": 0.70,
+  "climb_factor": 0.62,
+  "descent_factor": 0.90,
+  "days": [
+    {"label": "FRI", "gpx": "examples/hswp_late_d1.gpx", "start_local": "2026-09-11T12:30"},
+    {"label": "SAT", "gpx": "examples/hswp_late_d2.gpx", "start_local": "2026-09-12T06:00"},
+    {"label": "SUN", "gpx": "examples/hswp_late_d3.gpx", "start_local": "2026-09-13T05:00"}
+  ]
+}

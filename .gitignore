@@ -1,8 +1,13 @@
-runs/
-maps/
-dem/
 __pycache__/
+*.pyc
 *.png
 *.gif
 *.zip
+*.log
 .gmt/
+dem/
+relief/
+maps/
+runs/inreach_routes.json
+runs/glm_pilot.csv
+runs/fcst_d4.csv

@@ -80,9 +80,17 @@ def ltng_to_p(ltng):
 
 
 def fetch_hrrr_curve(lat, lon, hours_ahead=18, cycle=None,
-                     hourly_lightning_prob=None):
+                     hourly_lightning_prob=None, samples=None):
     """Return {valid_dt: {"p","cape","cin","pop","src"}} from HRRR direct.
-    P = max(environmental ramp on CAPE/CIN, explicit-LTNG ramp)."""
+    P = max(environmental ramp on CAPE/CIN, explicit-LTNG ramp).
+
+    samples: optional {valid_dt_utc: [(lat, lon), ...]} - when given, each
+    hour's fields are evaluated at every sample point and the hour takes
+    the MAX across them (follow-the-hiker mode: the samples are the
+    hiker's projected position with overlap for pace error). The GRIB
+    field for an hour is downloaded once regardless of sample count, so
+    extra points are free. (lat, lon) args remain the fallback point for
+    hours with no samples."""
     import pygrib
     if cycle is not None:
         cycles = [cycle]
@@ -102,7 +110,9 @@ def fetch_hrrr_curve(lat, lon, hours_ahead=18, cycle=None,
                 break
             t -= timedelta(hours=1)
     curve = {}
-    nearest = None  # cached (iy, ix) once grid located
+    nearest = None      # cached (iy, ix) for the fallback point
+    grid = None         # cached (lats, lons) arrays for sample lookups
+    sample_idx = {}     # (round(lat,3), round(lon,3)) -> (iy, ix)
     horizon = (cycles[0] + timedelta(hours=hours_ahead))
     for cyc in cycles:
       max_fh = 48 if cyc.hour in (0, 6, 12, 18) else 18
@@ -134,14 +144,30 @@ def fetch_hrrr_curve(lat, lon, hours_ahead=18, cycle=None,
             try:
                 g = pygrib.open(path)
                 grb = g.message(1)
-                if nearest is None:
-                    lats, lons = grb.latlons()
-                    lons = ((lons + 180) % 360) - 180
-                    d2 = (lats - lat) ** 2 + ((lons - lon)
+                import numpy as np
+                if grid is None:
+                    glats, glons = grb.latlons()
+                    glons = ((glons + 180) % 360) - 180
+                    grid = (glats, glons)
+                    d2 = (glats - lat) ** 2 + ((glons - lon)
                           * math.cos(math.radians(lat))) ** 2
-                    import numpy as np
                     nearest = np.unravel_index(np.argmin(d2), d2.shape)
-                vals[key] = float(grb.values[nearest])
+                pts_here = (samples or {}).get(valid_t)
+                if pts_here:
+                    v = None
+                    for sla, slo in pts_here:
+                        kk = (round(sla, 3), round(slo, 3))
+                        if kk not in sample_idx:
+                            d2 = ((grid[0] - sla) ** 2
+                                  + ((grid[1] - slo)
+                                     * math.cos(math.radians(sla))) ** 2)
+                            sample_idx[kk] = np.unravel_index(
+                                np.argmin(d2), d2.shape)
+                        x = float(grb.values[sample_idx[kk]])
+                        v = x if v is None else max(v, x)
+                    vals[key] = v
+                else:
+                    vals[key] = float(grb.values[nearest])
                 g.close()
             except Exception:
                 pass
